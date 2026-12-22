@@ -14,6 +14,9 @@ This script:
      libraries that no Java binding reaches; see
      scripts/analyze_unanalysed_loaded_libs.py)
   8. Includes jna_ffi_analysis/union_syscalls.txt when present
+  8b. Includes extra_components/<name>/syscalls.txt (each labelled by its label.txt),
+     for parts SysPart cannot analyse that were covered another way and are
+     documented in that folder's README.md
   9. Merges with runc.txt default whitelist (if present)
  10. Creates <IMG_NAME>.txt with combined syscalls (no duplicates)
  11. Generates <IMG_NAME>.json seccomp profile from combined syscalls
@@ -59,6 +62,17 @@ def read_syscalls_file(filepath: Path) -> Set[str]:
     return syscalls
 
 
+# Result folders SysPart could not produce a result for: compute_syscalls_lowmem.sh
+# exits 3 on a call-graph crash and leaves syspart_failed.txt, or (crash exclusion)
+# excluded_starts_syspart_crash.txt when every start function crashes or times out.
+# Reported as "unanalysable (SysPart crash)" rather than as a missing result.
+UNANALYSABLE: List[str] = []
+SYSPART_FAILURE_MARKERS = ("syspart_failed.txt", "excluded_starts_syspart_crash.txt")
+
+
+RUNTIME_BINARIES = {"runc"}
+
+
 def process_directory(base_dir: Path, dir_type: str) -> Tuple[Set[str], List[str], List[str]]:
     """
     Process a directory (syscalls_BIN_* or syscalls_LIBS_*) and collect syscalls.
@@ -76,8 +90,9 @@ def process_directory(base_dir: Path, dir_type: str) -> Tuple[Set[str], List[str
         print(f"⚠ Warning: Directory does not exist: {base_dir}")
         return all_syscalls, empty_files, missing_files
 
-    # Get all subdirectories
-    subdirs = [d for d in base_dir.iterdir() if d.is_dir()]
+    # Get all subdirectories. The container runtime (runc) is not a container binary: its syscalls
+    # come from the runc.txt whitelist only (an older run may still hold a runc result here).
+    subdirs = [d for d in base_dir.iterdir() if d.is_dir() and d.name not in RUNTIME_BINARIES]
 
     if not subdirs:
         print(f"⚠ Warning: No subdirectories found in {base_dir}")
@@ -93,6 +108,10 @@ def process_directory(base_dir: Path, dir_type: str) -> Tuple[Set[str], List[str
         subdir_name = subdir.name
 
         if not syscalls_file.exists():
+            if any((subdir / m).exists() for m in SYSPART_FAILURE_MARKERS):
+                UNANALYSABLE.append(f"{dir_type}: {subdir_name}")
+                print(f"  ✗ {subdir_name}: unanalysable (SysPart crash), no syscalls.txt")
+                continue
             missing_files.append(subdir_name)
             print(f"  ✗ {subdir_name}: syscalls.txt MISSING")
             continue
@@ -320,6 +339,25 @@ def main():
                 print(f"    - {candidate}")
 
     # =========================================================================
+    # STEP 4b: Extra components (documented in extra_components/<name>/README.md)
+    # =========================================================================
+    print("\n" + "="*70)
+    print("STEP 4b: Loading Extra Components")
+    print("="*70)
+
+    extra_syscalls = set()
+    extra_rows = []
+    for comp in sorted((project_root / "extra_components").glob("*/syscalls.txt")):
+        label_file = comp.parent / "label.txt"
+        label = label_file.read_text().strip() if label_file.exists() else comp.parent.name
+        comp_syscalls = read_syscalls_file(comp)
+        extra_rows.append((label, len(comp_syscalls)))
+        extra_syscalls |= comp_syscalls
+        print(f"\n  ✓ {label}: {len(comp_syscalls)} syscalls ({comp})")
+    if not extra_rows:
+        print("\n  No extra components.")
+
+    # =========================================================================
     # STEP 5: Load runc.txt Default Whitelist
     # =========================================================================
     print("\n" + "="*70)
@@ -347,14 +385,20 @@ def main():
     # Combine all sets (set union automatically removes duplicates)
     # Order: binary + library + unanalysed library + JNA/FFI + runc whitelist
     combined_syscalls = (binary_syscalls | library_syscalls | unanalysed_syscalls
-                         | jna_ffi_syscalls | runc_syscalls)
+                         | jna_ffi_syscalls | extra_syscalls | runc_syscalls)
 
     print(f"\nBinary syscalls:      {len(binary_syscalls)}")
     print(f"Library syscalls:     {len(library_syscalls)}")
     print(f"Unanalysed libraries: {len(unanalysed_syscalls)}")
     print(f"JNA/FFI syscalls:     {len(jna_ffi_syscalls)}")
+    for label, n in extra_rows:
+        print(f"Extra component:      {n}  ({label})")
     print(f"Runc whitelist:       {len(runc_syscalls)}")
     print(f"Combined (unique):    {len(combined_syscalls)}")
+    if extra_syscalls:
+        only_extra = extra_syscalls - (binary_syscalls | library_syscalls | unanalysed_syscalls
+                                       | jna_ffi_syscalls | runc_syscalls)
+        print(f"Only from extra components: {len(only_extra)} {sorted(only_extra)}")
 
     # Report what each additional source contributes beyond binary + library
     base = binary_syscalls | library_syscalls
@@ -415,6 +459,11 @@ def main():
     print(f"  - Empty:     {len(lib_empty)}")
     print(f"  - Missing:   {len(lib_missing)}")
     print(f"  - Syscalls:  {len(library_syscalls)} unique")
+
+    if UNANALYSABLE:
+        print(f"\nUnanalysable (SysPart crash): {len(UNANALYSABLE)}")
+        for name in UNANALYSABLE:
+            print(f"    - {name}")
 
     print(f"\nRunc Whitelist:")
     if runc_syscalls:

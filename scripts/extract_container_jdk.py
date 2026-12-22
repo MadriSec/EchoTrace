@@ -201,24 +201,137 @@ def _repack_jmod_to_jar(jmod_path: Path, jar_path: Path) -> None:
                 dst.writestr(stripped, fin.read(), compress_type=zipfile.ZIP_DEFLATED)
 
 
-def extract_jrt(container: str, java_home: str, out_dir: Path) -> None:
-    """No jmods on disk (JRE-only image).  Run JrtDumper inside the container
-    using its own JVM; it walks jrt:/ and writes one JAR per module."""
+def extract_jrt(container: str, java_home: str, out_dir: Path, major: int) -> None:
+    """Extract JRT modules from a JRE-only image, preferring host jimage."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    completion_marker = out_dir / ".jrt-extraction-complete"
+    host_jimage = _find_host_jimage(major)
+    if host_jimage is not None:
+        _extract_jrt_with_host_jimage(container, java_home, out_dir, host_jimage)
+        completion_marker.write_text("JRT module extraction completed\n", encoding="utf-8")
+        return
+
     dumper_jar = _ensure_jrt_dumper_jar()
     cont_tmp = "/tmp/_extract_container_jdk"
     container_jar = f"{cont_tmp}/JrtDumper.jar"
     container_out = f"{cont_tmp}/jars"
 
-    # Push dumper into the container, run it, copy results back, clean up.
-    docker_exec(container, f"mkdir -p {cont_tmp} && rm -rf {container_out}")
+    # Recover completed module JARs from a previous attempt. Validate them on
+    # the host: a SIGKILL from the old all-at-once dumper could leave a
+    # non-empty but truncated JAR in the container work directory.
+    docker_exec(container, f"mkdir -p {cont_tmp} {container_out}")
     run(["docker", "cp", str(dumper_jar), f"{container}:{container_jar}"])
-    print(f"  running JrtDumper inside {container}...")
-    out = docker_exec(container,
-                      f"{java_home}/bin/java -cp {container_jar} JrtDumper {container_out} ALL")
+    try:
+        run(["docker", "cp", f"{container}:{container_out}/.", str(out_dir)])
+    except subprocess.CalledProcessError:
+        pass
+    for candidate in out_dir.glob("*.jar"):
+        try:
+            with zipfile.ZipFile(candidate) as archive:
+                if not archive.infolist():
+                    raise zipfile.BadZipFile("CRC check failed")
+        except (OSError, zipfile.BadZipFile):
+            candidate.unlink(missing_ok=True)
+    docker_exec(container, f"rm -f {container_out}/*.jar {container_out}/*.tmp")
+    # Seed the container-side work directory from any host-side partial result
+    # (for example, if the previous container was replaced after interruption).
+    for completed_jar in out_dir.glob("*.jar"):
+        run(["docker", "cp", str(completed_jar),
+             f"{container}:{container_out}/{completed_jar.name}"])
+    java = shlex.quote(f"{java_home}/bin/java")
+    jar = shlex.quote(container_jar)
+    target_dir = shlex.quote(container_out)
+    # SerialGC and a modest heap keep total JVM memory below the default
+    # container limit while still allowing JrtDumper to stream class files.
+    command = (
+        "set -eu; "
+        f"{java} --list-modules | cut -d@ -f1 | while IFS= read -r module; do "
+        f"[ -n \"$module\" ] || continue; "
+        f"if [ -s {target_dir}/\"$module\".jar ]; then "
+        "echo \"Skipping completed module $module\"; continue; fi; "
+        "echo \"Dumping module $module\"; "
+        f"if {java} -Xms16m -Xmx128m -XX:+UseSerialGC -cp {jar} "
+        f"JrtDumper {target_dir} \"$module\"; then :; else "
+        f"rc=$?; rm -f {target_dir}/\"$module\".jar; exit $rc; fi; "
+        "done"
+    )
+    print(f"  dumping JRT modules individually inside {container} (heap capped at 128 MiB)...")
+    try:
+        out = docker_exec(container, command)
+    except subprocess.CalledProcessError as exc:
+        completion_marker.unlink(missing_ok=True)
+        try:
+            run(["docker", "cp", f"{container}:{container_out}/.", str(out_dir)])
+        except subprocess.CalledProcessError:
+            pass
+        detail = (exc.stderr or exc.stdout or "").strip()
+        raise RuntimeError(
+            f"JRT module extraction failed (docker exec exit {exc.returncode}). "
+            "Completed module JARs were kept; rerun the extractor to resume."
+            + (f"\n{detail}" if detail else "")
+        ) from exc
     print("  " + out.replace("\n", "\n  "))
     run(["docker", "cp", f"{container}:{container_out}/.", str(out_dir)])
+    completion_marker.write_text("JRT module extraction completed\n", encoding="utf-8")
     docker_exec(container, f"rm -rf {cont_tmp}")
+
+
+def _find_host_jimage(major: int) -> Path | None:
+    """Find a local jimage utility from the same JDK major version."""
+    candidates = []
+    path_tool = shutil.which("jimage")
+    if path_tool:
+        candidates.append(Path(path_tool))
+    candidates.extend(sorted(Path("/usr/lib/jvm").glob("*/bin/jimage")))
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            version = run([str(candidate), "--version"])
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        match = re.search(r"\b(\d+)(?:\.\d+)*\b", version)
+        if match and int(match.group(1)) == major:
+            return candidate
+    return None
+
+
+def _extract_jrt_with_host_jimage(container: str, java_home: str,
+                                  out_dir: Path, jimage: Path) -> None:
+    """Copy the compact JRE module image and unpack it with local jimage.
+
+    This avoids launching a memory-hungry Java process in a constrained
+    application container. The host tool must match the JDK major version.
+    """
+    modules_path = f"{java_home}/lib/modules"
+    for stale in out_dir.glob("*.jar.tmp"):
+        stale.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="echotrace-jrt-") as work:
+        work_dir = Path(work)
+        image_file = work_dir / "modules"
+        extracted_dir = work_dir / "extracted"
+        extracted_dir.mkdir()
+        print(f"  copying JRT image from container ({modules_path})...")
+        run(["docker", "cp", f"{container}:{modules_path}", str(image_file)])
+        print(f"  extracting JRT image with host tool {jimage}...")
+        run([str(jimage), "extract", f"--dir={extracted_dir}", str(image_file)])
+
+        modules = sorted(path for path in extracted_dir.iterdir() if path.is_dir())
+        if not modules:
+            raise RuntimeError(f"jimage extracted no modules from {modules_path}")
+
+        for module_dir in modules:
+            target = out_dir / f"{module_dir.name}.jar"
+            temporary_target = out_dir / f"{module_dir.name}.jar.tmp"
+            temporary_target.unlink(missing_ok=True)
+            with zipfile.ZipFile(temporary_target, "w", compression=zipfile.ZIP_DEFLATED) as jar:
+                for path in sorted(module_dir.rglob("*")):
+                    if path.is_file():
+                        jar.write(path, path.relative_to(module_dir).as_posix())
+            os.replace(temporary_target, target)
+            print(f"  packed: {target.name}")
 
 
 def _ensure_jrt_dumper_jar() -> Path:
@@ -382,7 +495,11 @@ def main() -> int:
     do_jars = not args.libs_only
     if do_jars:
         if jdk_dir.exists() and not args.force:
-            print(f"  reusing existing {jdk_dir}/  (use --force to re-extract)")
+            if major >= 9 and not has_jmods and not (jdk_dir / ".jrt-extraction-complete").is_file():
+                print(f"  resuming incomplete JRT extraction in {jdk_dir}/...")
+                extract_jrt(container, java_home, jdk_dir, major)
+            else:
+                print(f"  reusing existing {jdk_dir}/  (use --force to re-extract)")
         else:
             if jdk_dir.exists():
                 shutil.rmtree(jdk_dir)
@@ -391,7 +508,7 @@ def main() -> int:
             elif has_jmods:
                 extract_jmods(container, java_home, jdk_dir)
             else:
-                extract_jrt(container, java_home, jdk_dir)
+                extract_jrt(container, java_home, jdk_dir, major)
         print()
         print(f"JDK runtime jars: {jdk_dir.resolve()}/")
 

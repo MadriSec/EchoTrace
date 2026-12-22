@@ -5,6 +5,7 @@ import java.net.URI;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
@@ -64,9 +65,10 @@ public final class JrtDumper {
             if (filter != null && !filter.contains(module)) continue;
             Path moduleRoot = modulesRoot.resolve(module);
             Path target = outDir.resolve(module + ".jar");
+            Path temporaryTarget = outDir.resolve(module + ".jar.tmp");
 
             int written = 0;
-            try (OutputStream os = Files.newOutputStream(target);
+            try (OutputStream os = Files.newOutputStream(temporaryTarget);
                  JarOutputStream jout = new JarOutputStream(os);
                  Stream<Path> walker = Files.walk(moduleRoot)) {
                 for (Path p : (Iterable<Path>) walker::iterator) {
@@ -84,6 +86,9 @@ public final class JrtDumper {
                     }
                 }
             }
+            // Publish only complete archives. If the process is killed while
+            // writing, the next run can safely ignore the .tmp file.
+            Files.move(temporaryTarget, target, StandardCopyOption.REPLACE_EXISTING);
             entryCounts.put(module, written);
             totalModules++;
         }

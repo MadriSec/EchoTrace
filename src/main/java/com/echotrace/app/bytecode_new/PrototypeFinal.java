@@ -916,6 +916,14 @@ public class PrototypeFinal {
     static class Util {
         public static Set<String> visitedMethod = new HashSet<>();
         public static Set<String> visitedNative = new HashSet<>();
+        /** Internal names whose static initializers have been visited. */
+        public static Set<String> visitedClassInit = new HashSet<>();
+        /** Virtual dispatch (RTA): reached virtual/interface call targets, keyed by static owner. */
+        public static Map<String, Set<String>> virtualCallsByOwner = new HashMap<>();
+        /** Instantiated classes (NEW reached), keyed by each of their supertypes. */
+        public static Map<String, Set<String>> instancesBelow = new HashMap<>();
+        /** "class#method+descriptor" pairs already dispatched to. */
+        public static Set<String> dispatched = new HashSet<>();
 
         /**
          * Prints visual separator line for output formatting
@@ -951,6 +959,11 @@ public class PrototypeFinal {
     static class ClassFilter extends ClassVisitor {
         private String identifier;
         private String className;
+        /** True once the class declares the method named by {@link #identifier}. */
+        boolean found;
+        /** Internal names of the supertypes, used to resolve inherited methods. */
+        String superName;
+        String[] interfaces;
 
         public ClassFilter(String identifier) {
             super(Opcodes.ASM9);
@@ -959,12 +972,15 @@ public class PrototypeFinal {
 
         public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
             this.className = name.replace('/', '.');
+            this.superName = superName;
+            this.interfaces = interfaces;
         }
 
         public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
             if (!this.identifier.equals(name+descriptor)) {
                 return null;
             }
+            found = true;
             if ((access & 256) > 0) {
                 System.out.println("[ * Find a native method * ] " + className + '.' +name);
                 Util.visitedNative.add(className + '.' +name);
@@ -1041,28 +1057,185 @@ public class PrototypeFinal {
             }
 
             Util.visitedMethod.add(className+name+descriptor);
-            try {
-                String resourceName = className.replace('.', '/') + ".class";
-                InputStream is = null;
-                if (targetClassLoader != null) {
-                    is = targetClassLoader.getResourceAsStream(resourceName);
-                    // jmod / tooling sometimes leaves entries under classes/ rather than JAR root
-                    if (is == null) {
-                        is = targetClassLoader.getResourceAsStream("classes/" + resourceName);
-                    }
-                }
-                if (is == null) {
-                    return;
-                }
-                ClassReader cr = new ClassReader(is);
-                is.close();
-                ClassFilter cf = new ClassFilter(name+descriptor);
-                cr.accept(cf, 0);
-            } catch (IOException e) {
-                // Class not found in target JARs — skip
+            if (opcode == Opcodes.INVOKESTATIC) {
+                visitClassInit(owner);
+            }
+            resolveAndVisit(owner, name + descriptor);
+            if ((opcode == Opcodes.INVOKEVIRTUAL || opcode == Opcodes.INVOKEINTERFACE) && !name.startsWith("<")) {
+                addVirtualCall(owner, name + descriptor);
             }
 
             super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+        }
+
+        @Override
+        public void visitTypeInsn(int opcode, String type) {
+            if (opcode == Opcodes.NEW) {
+                visitClassInit(type);
+                addInstantiated(type);
+            }
+            super.visitTypeInsn(opcode, type);
+        }
+
+        /**
+         * Virtual dispatch by rapid type analysis. The invoke instruction names
+         * the static type, but the JVM runs the override of the receiver's
+         * class, e.g. {@code File.delete()} calls {@code fs.delete(this)} on the
+         * abstract {@code FileSystem}, which runs {@code UnixFileSystem.delete}
+         * and its native {@code delete0} (rmdir). For every reached virtual or
+         * interface call, the method is also resolved from each instantiated
+         * subtype of its owner; a class instantiated later is matched against
+         * the calls already reached.
+         */
+        private static void addVirtualCall(String owner, String identifier) {
+            if (!Util.virtualCallsByOwner.computeIfAbsent(owner, k -> new HashSet<>()).add(identifier)) {
+                return;
+            }
+            for (String cls : new ArrayList<>(Util.instancesBelow.getOrDefault(owner, Collections.emptySet()))) {
+                dispatch(cls, identifier);
+            }
+        }
+
+        private static void addInstantiated(String type) {
+            if (Util.instancesBelow.getOrDefault(type, Collections.emptySet()).contains(type)) {
+                return;
+            }
+            Set<String> supers = supertypes(type);
+            for (String s : supers) {
+                Util.instancesBelow.computeIfAbsent(s, k -> new HashSet<>()).add(type);
+            }
+            for (String s : supers) {
+                for (String id : new ArrayList<>(Util.virtualCallsByOwner.getOrDefault(s, Collections.emptySet()))) {
+                    dispatch(type, id);
+                }
+            }
+        }
+
+        private static void dispatch(String cls, String identifier) {
+            if (Util.dispatched.add(cls + "#" + identifier)) {
+                resolveAndVisit(cls, identifier);
+            }
+        }
+
+        /** {@code type} and all its superclasses and superinterfaces on the classpath. */
+        private static Set<String> supertypes(String type) {
+            Set<String> out = new LinkedHashSet<>();
+            Deque<String> todo = new ArrayDeque<>();
+            todo.add(type);
+            while (!todo.isEmpty()) {
+                String c = todo.poll();
+                if (!out.add(c)) {
+                    continue;
+                }
+                ClassFilter cf = visitIfPresent(c, "");
+                if (cf == null) {
+                    continue;
+                }
+                if (cf.superName != null) {
+                    todo.add(cf.superName);
+                }
+                if (cf.interfaces != null) {
+                    todo.addAll(Arrays.asList(cf.interfaces));
+                }
+            }
+            return out;
+        }
+
+        @Override
+        public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+            if (opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC) {
+                visitClassInit(owner);
+            }
+            super.visitFieldInsn(opcode, owner, name, descriptor);
+        }
+
+        /**
+         * Visits the static initializers the JVM runs when {@code owner} is
+         * first used (NEW, GETSTATIC/PUTSTATIC, INVOKESTATIC): the class's own
+         * {@code <clinit>} and those of its superclasses. No invoke instruction
+         * names a {@code <clinit>}, so without this natives that are called only
+         * from one are never reached, e.g. {@code FileDispatcherImpl.init}
+         * (socketpair) or {@code FileInputStream.initIDs}.
+         */
+        private static void visitClassInit(String owner) {
+            String cls = owner;
+            while (cls != null && Util.visitedClassInit.add(cls)) {
+                Util.visitedMethod.add(cls.replace('/', '.') + "<clinit>()V");
+                ClassFilter cf = visitIfPresent(cls, "<clinit>()V");
+                if (cf == null) {
+                    break;
+                }
+                cls = cf.superName;
+            }
+        }
+
+        /**
+         * Visits the method {@code identifier} as the JVM would resolve it from
+         * {@code owner}: the owner itself, then its superclass chain, then its
+         * superinterfaces (breadth-first). The invoke instruction names the
+         * static owner, which for an inherited method does not declare it, e.g.
+         * {@code INVOKEVIRTUAL MyStream.read()} for a method declared on
+         * {@code FileInputStream}. Stops at the first class that declares it.
+         */
+        private static void resolveAndVisit(String owner, String identifier) {
+            Deque<String> interfaces = new ArrayDeque<>();
+            Set<String> seen = new HashSet<>();
+            String cls = owner;
+            while (cls != null && seen.add(cls)) {
+                ClassFilter cf = visitIfPresent(cls, identifier);
+                if (cf == null) {
+                    break; // superclass not on the classpath; superinterfaces may still declare it
+                }
+                if (cf.found) {
+                    return;
+                }
+                if (cf.interfaces != null) {
+                    interfaces.addAll(Arrays.asList(cf.interfaces));
+                }
+                cls = cf.superName;
+            }
+            while (!interfaces.isEmpty()) {
+                String iface = interfaces.poll();
+                if (!seen.add(iface)) {
+                    continue;
+                }
+                ClassFilter cf = visitIfPresent(iface, identifier);
+                if (cf == null) {
+                    continue;
+                }
+                if (cf.found) {
+                    return;
+                }
+                if (cf.interfaces != null) {
+                    interfaces.addAll(Arrays.asList(cf.interfaces));
+                }
+            }
+        }
+
+        /** Reads {@code internalName} from the target loader through a ClassFilter; null if absent. */
+        private static ClassFilter visitIfPresent(String internalName, String identifier) {
+            if (targetClassLoader == null) {
+                return null;
+            }
+            String resourceName = internalName + ".class";
+            try {
+                InputStream is = targetClassLoader.getResourceAsStream(resourceName);
+                // jmod / tooling sometimes leaves entries under classes/ rather than JAR root
+                if (is == null) {
+                    is = targetClassLoader.getResourceAsStream("classes/" + resourceName);
+                }
+                if (is == null) {
+                    return null;
+                }
+                ClassReader cr = new ClassReader(is);
+                is.close();
+                ClassFilter cf = new ClassFilter(identifier);
+                cr.accept(cf, 0);
+                return cf;
+            } catch (IOException e) {
+                // Class not found in target JARs — skip
+                return null;
+            }
         }
     }
 

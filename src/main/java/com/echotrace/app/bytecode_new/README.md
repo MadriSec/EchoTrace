@@ -38,7 +38,7 @@ public class System {
 
 `PrototypeFinal` has two modes:
 
-- **Mode 1 (`--1`, used by the pipeline):** ASM scan of every `.class` in the JARs under the target directory. Any method with the `ACC_NATIVE` flag is a native method. Runtime JARs passed with `--runtime` (or `PROTOTYPE_RUNTIME_DIR`) are only placed on the class loader; they are not scanned wholesale, so a JDK native is reported only when an invoke chain from the application reaches it.
+- **Mode 1 (`--1`, used by the pipeline):** ASM scan of every `.class` in the JARs under the target directory. Any method with the `ACC_NATIVE` flag is a native method. Runtime JARs passed with `--runtime` (or `PROTOTYPE_RUNTIME_DIR`) are only placed on the class loader; they are not scanned wholesale, so a JDK native is reported only when an invoke chain from the application reaches it. Each invoke is resolved as the JVM resolves it: the instruction's owner, then its superclasses, then its superinterfaces, so inherited methods are followed. The static initializers (`<clinit>`) the JVM runs on first use of a class (`NEW`, static field access, `INVOKESTATIC`) are visited, with those of its superclasses. Virtual and interface calls are also dispatched by rapid type analysis (RTA): each reached call is resolved from every instantiated subtype of its owner, and a class instantiated later is matched against the calls already reached (e.g. `File.delete()` → `UnixFileSystem.delete` → native `delete0`).
 - **Mode 2 (`--2`, the CLI default):** SootUp worklist over Jimple IR, starting from the target JARs and following calls into a dependencies directory. Requires `<dependencies-directory>` as a second positional argument.
 
 **Symbol naming convention:**
@@ -55,7 +55,7 @@ java.lang.System.nanoTime  →  Java_java_lang_System_nanoTime (in libjava.so)
 
 Both land in `outputs_<IMG_NAME>/` when the target directory is `JARFILES_<IMG_NAME>`; override with `-Dprototype.output.dir=<path>`.
 
-**Limitations:** None for detection. The method is always visible in bytecode. The harder problem is *mapping* the method to a library (done downstream by `scripts/mapped_updated.py`).
+**Limitations:** Natives declared in the target JARs are always found. For runtime natives, `invokedynamic` targets (lambdas, method references) are not followed, and RTA over-approximates: a native is reported when any instantiated subtype's override reaches it. The harder problem is *mapping* the method to a library (done downstream by `scripts/mapped_updated.py`).
 
 ---
 
@@ -309,7 +309,7 @@ mvn -f pom.xml -q clean compile exec:java \
   -Dexec.args="<JARFILES_dir> <outputs_dir> <RUNTIME_dir>"
 ```
 
-It writes each detector's hits, the merged `jna_hits.txt` / `ffi_all_hits.txt` (`Format: detector | payload`), `analyzed_jars.txt`, and `native_methods.txt` into `<outputs_dir>`.
+`JNADetector` passes `<RUNTIME_dir>` to `PrototypeFinal` as `--runtime`, and to the SootUp detectors by setting `detector.runtime.dir` while they run (an explicit `-Ddetector.runtime.dir` still wins), so JDK types resolve against the container's JDK rather than the host JRE. It writes each detector's hits, the merged `jna_hits.txt` / `ffi_all_hits.txt` (`Format: detector | payload`), `analyzed_jars.txt`, and `native_methods.txt` into `<outputs_dir>`.
 
 Each detector can also be run on its own after `./build.sh`. The SootUp detectors take `<jars-dir> [outDir]`; add `-Ddetector.runtime.dir=<RUNTIME_dir>` to put the container JDK on the analysis classpath. Without `outDir`, `JnaIfaceDetector`, `JnaDynDetector` and `JnaDirectMapDetector` write to `outputs_<name>/` (derived from `JARFILES_<name>`), while `FfiDetector` and `JnrFfiDetector` write to the current directory.
 
