@@ -26,6 +26,7 @@ Dynamic Capture -> Bytecode Analysis -> Native Mapping
 - [End-to-End Pipeline](#end-to-end-pipeline)
 - [Project Structure](#project-structure)
 - [Quick Start](#quick-start)
+- [Code Used for the Evaluation Results](#code-used-for-the-evaluation-results)
 - [Results](#evaluation-results-snapshot)
 - [License](#license)
 
@@ -412,6 +413,7 @@ scripts/                       # dynamic capture, extraction, mapping, SysPart o
 src/main/java/.../bytecode_new # Java bytecode/native-binding detectors
 SysPartCode/                   # SysPart submodule
 runc.txt                       # baseline runtime syscalls merged into generated profiles
+pipelines/latest_versions/     # scripts + runc.txt of the latest-version evaluation, as run
 ```
 
 The `SysPartCode/` submodule tracks the upstream [SysPartCode optimizations branch](https://github.com/vidyalakshmir/SysPartCode/tree/optimizations).
@@ -736,6 +738,15 @@ Verify the wrapper against the pipeline with:
 python3 echotrace_mcp.py --selfcheck
 ```
 
+
+## Code Used for the Evaluation Results
+
+The evaluation has two sets of 10 container images. Both used the bytecode detector in `src/` (recorded in the result folders as commit `89bf135`).
+
+- **JDK 8 set** (Debian 10, Temurin 8u504; images in `DockerFiles/jdk8-buster/`): `scripts/` and `runc.txt` at the repository root, driven by `scripts/run_jdk8_target.sh`, including the libjvm-imports and vtable-start steps (`scripts/analyse_jvm_imports.sh`, `scripts/add_vtable_starts.py`).
+- **Latest-version set** (JDK 8 to 25): the scripts and `runc.txt` in [`pipelines/latest_versions/`](pipelines/latest_versions/README.md), driven by `run_latest_target.sh`. Ten shared scripts differ from the root `scripts/`, so that set is kept separately, exactly as it ran.
+
+---
 
 ## Evaluation Results Snapshot
 
